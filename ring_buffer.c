@@ -33,56 +33,98 @@ static rb_status_t rb_clear_core(ring_buffer *rb_handle)
     return RB_OK ;
 }
 
+static rb_status_t rb_write_byte_core(ring_buffer *rb_handle, uint8_t data)
+{
+    uint32_t max_len = rb_handle->max_Length ;
+    uint32_t len = rb_handle->Length ;
+    if(len == max_len)
+        return RB_ERR_FULL ;
+    uint32_t tail = rb_handle->tail ;
+    uint8_t *buf = rb_handle->array_addr ;
+    uint32_t next_tail = tail + 1u ;
+    if(next_tail == max_len)
+        next_tail = 0u ;
+    rb_handle->tail = next_tail ;
+    rb_handle->Length = len + 1u ;
+    buf[tail] = data ;
+    return RB_OK ;
+}
+
+static rb_status_t rb_read_byte_core(ring_buffer *rb_handle, uint8_t *output_addr)
+{
+    uint32_t len = rb_handle->Length ;
+    if(len == 0u)
+        return RB_ERR_EMPTY ;
+    uint32_t max_len = rb_handle->max_Length ;
+    uint32_t head = rb_handle->head ;
+    uint8_t byte = rb_handle->array_addr[head] ;
+    uint32_t next_head = head + 1u ;
+    if(next_head == max_len)
+        next_head = 0u ;
+    rb_handle->head = next_head ;
+    rb_handle->Length = len - 1u ;
+    *output_addr = byte ;
+    return RB_OK ;
+}
+
 static rb_status_t rb_write_string_core(ring_buffer *rb_handle, const uint8_t *input_addr, uint32_t write_Length)
 {
+    uint32_t max_len = rb_handle->max_Length ;
+    uint32_t len = rb_handle->Length ;
     //剩余空间不足则整体拒绝（先减后比，防止长度回绕绕过检查）
-    if(write_Length > (rb_handle->max_Length - rb_handle->Length))
+    if(write_Length > (max_len - len))
         return RB_ERR_FULL ;
-    uint32_t write_size_a, write_size_b ;
-    if((rb_handle->max_Length - rb_handle->tail) < write_Length)
+    uint32_t tail = rb_handle->tail ;
+    uint8_t *buf = rb_handle->array_addr ;
+    uint32_t avail_tail = max_len - tail ;
+    if(avail_tail < write_Length)
     {
-        //写入长度小于顺序可用空间，拆成两段分别写入
-        write_size_a = rb_handle->max_Length - rb_handle->tail ;
-        write_size_b = write_Length - write_size_a ;
-        memcpy(rb_handle->array_addr + rb_handle->tail, input_addr, write_size_a);
-        memcpy(rb_handle->array_addr, input_addr + write_size_a, write_size_b);
+        //写入长度大于顺序可用空间，拆成两段分别写入
+        uint32_t write_size_b = write_Length - avail_tail ;
         rb_handle->tail = write_size_b ;
+        rb_handle->Length = len + write_Length ;
+        memcpy(buf + tail, input_addr, avail_tail);
+        memcpy(buf, input_addr + avail_tail, write_size_b);
     }
     else
     {
-        write_size_a = write_Length ;
-        memcpy(rb_handle->array_addr + rb_handle->tail, input_addr, write_size_a);
-        rb_handle->tail += write_size_a ;
-        if(rb_handle->tail == rb_handle->max_Length)
-            rb_handle->tail = 0 ;//尾指针写到数组尾部，回到开头
+        uint32_t next_tail = tail + write_Length ;
+        if(next_tail == max_len)
+            next_tail = 0u ;//尾指针写到数组尾部，回到开头
+        rb_handle->tail = next_tail ;
+        rb_handle->Length = len + write_Length ;
+        memcpy(buf + tail, input_addr, write_Length);
     }
-    rb_handle->Length += write_Length ;
     return RB_OK ;
 }
 
 static rb_status_t rb_read_string_core(ring_buffer *rb_handle, uint8_t *output_addr, uint32_t read_Length)
 {
-    if(read_Length > rb_handle->Length)
+    uint32_t len = rb_handle->Length ;
+    if(read_Length > len)
         return RB_ERR_EMPTY ;
-    uint32_t Read_size_a, Read_size_b ;
-    if(read_Length > (rb_handle->max_Length - rb_handle->head))
+    uint32_t max_len = rb_handle->max_Length ;
+    uint32_t head = rb_handle->head ;
+    const uint8_t *buf = rb_handle->array_addr ;
+    uint32_t avail_head = max_len - head ;
+    if(read_Length > avail_head)
     {
-        //读取长度小于顺序可用空间，拆成两段分别读取
-        Read_size_a = rb_handle->max_Length - rb_handle->head ;
-        Read_size_b = read_Length - Read_size_a ;
-        memcpy(output_addr, rb_handle->array_addr + rb_handle->head, Read_size_a);
-        memcpy(output_addr + Read_size_a, rb_handle->array_addr, Read_size_b);
+        //读取长度大于顺序可用空间，拆成两段分别读取
+        uint32_t Read_size_b = read_Length - avail_head ;
         rb_handle->head = Read_size_b ;
+        rb_handle->Length = len - read_Length ;
+        memcpy(output_addr, buf + head, avail_head);
+        memcpy(output_addr + avail_head, buf, Read_size_b);
     }
     else
     {
-        Read_size_a = read_Length ;
-        memcpy(output_addr, rb_handle->array_addr + rb_handle->head, Read_size_a);
-        rb_handle->head += Read_size_a ;
-        if(rb_handle->head == rb_handle->max_Length)
-            rb_handle->head = 0 ;//头指针读到数组尾部，回到开头
+        uint32_t next_head = head + read_Length ;
+        if(next_head == max_len)
+            next_head = 0u ;//头指针读到数组尾部，回到开头
+        rb_handle->head = next_head ;
+        rb_handle->Length = len - read_Length ;
+        memcpy(output_addr, buf + head, read_Length);
     }
-    rb_handle->Length -= read_Length ;
     return RB_OK ;
 }
 
@@ -104,16 +146,23 @@ static rb_status_t rb_peek_string_core(ring_buffer *rb_handle, uint8_t *output_a
     uint32_t peek_len = rb_handle->Length ;
     if(peek_len > max_len)
         peek_len = max_len ;
-    uint32_t copy_size_a = peek_len ;
-    uint32_t copy_size_b = 0 ;
-    if(peek_len > (rb_handle->max_Length - rb_handle->head))
-    {
-        copy_size_a = rb_handle->max_Length - rb_handle->head ;
-        copy_size_b = peek_len - copy_size_a ;
-    }
-    memcpy(output_addr, rb_handle->array_addr + rb_handle->head, copy_size_a);
-    memcpy(output_addr + copy_size_a, rb_handle->array_addr, copy_size_b);
     *copied_Length = peek_len ;
+    if(peek_len == 0u)
+        return RB_OK ;
+    uint32_t cap = rb_handle->max_Length ;
+    uint32_t head = rb_handle->head ;
+    const uint8_t *buf = rb_handle->array_addr ;
+    uint32_t avail_head = cap - head ;
+    if(peek_len > avail_head)
+    {
+        uint32_t copy_size_b = peek_len - avail_head ;
+        memcpy(output_addr, buf + head, avail_head);
+        memcpy(output_addr + avail_head, buf, copy_size_b);
+    }
+    else
+    {
+        memcpy(output_addr, buf + head, peek_len);
+    }
     return RB_OK ;
 }
 
@@ -157,7 +206,7 @@ rb_status_t RB_Write_Byte(ring_buffer *rb_handle, uint8_t data)
     if(rb_handle == NULL)
         return RB_ERR_PARAM ;
     key = RB_CRITICAL_ENTER() ;
-    ret = rb_write_string_core(rb_handle, &data, 1u) ;
+    ret = rb_write_byte_core(rb_handle, data) ;
     RB_CRITICAL_EXIT(key) ;
     return ret ;
 }
@@ -183,7 +232,7 @@ rb_status_t RB_Read_Byte(ring_buffer *rb_handle, uint8_t *output_addr)
     if(rb_handle == NULL || output_addr == NULL)
         return RB_ERR_PARAM ;
     key = RB_CRITICAL_ENTER() ;
-    ret = rb_read_string_core(rb_handle, output_addr, 1u) ;
+    ret = rb_read_byte_core(rb_handle, output_addr) ;
     RB_CRITICAL_EXIT(key) ;
     return ret ;
 }

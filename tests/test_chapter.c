@@ -567,6 +567,40 @@ static void t_c_null_guard(void)
     TF_CHECK(RBC_Get_Chapter_Free_Size(NULL) == 0u, "Chapter_Free_Size(NULL) != 0");
 }
 
+/* 定向回归：首分段快路径（init_flag==1）与多段写入/删除跨越分段环末尾回绕 */
+static void t_c_chapter_ring_wrap(void)
+{
+    csetup(64u, 8u); /* 2 个分段环槽位（8 字节），总容量 3 条分段 */
+    uint8_t msg[4] = {0x10, 0x20, 0x30, 0x40};
+    uint8_t out[8];
+    uint32_t olen = 0u;
+
+    /* 连续 6 轮单段写-结-读：每轮走 init_flag==1 快路径，分段环 head/tail 反复跨越 8 字节回绕 */
+    for (uint32_t round = 0u; round < 6u; round++) {
+        msg[0] = (uint8_t)(0x30u + round);
+        TF_CHECK(mb(msg[0]) == RB_OK, "init wrap wb %u", (unsigned)round);
+        TF_CHECK(ms(msg + 1, 2u) == RB_OK, "init wrap ws %u", (unsigned)round);
+        TF_CHECK(mend() == RB_OK, "init wrap end %u", (unsigned)round);
+        cstate_check("init-wrap-after-end");
+        TF_CHECK(mrc(out, &olen) == RB_OK, "init wrap read %u", (unsigned)round);
+        TF_CHECK(olen == 3u && out[0] == msg[0], "init wrap payload %u", (unsigned)round);
+        cstate_check("init-wrap-after-read");
+    }
+
+    /* 填满 3 条分段（1 条头分段 + 2 条入分段环），再跨越分段环末尾执行批量删除 */
+    for (uint32_t i = 0u; i < 3u; i++) {
+        msg[0] = (uint8_t)(0xA0u + i);
+        TF_CHECK(ms(msg, 3u + (i & 1u)) == RB_OK, "fill ws %u", (unsigned)i);
+        TF_CHECK(mend() == RB_OK, "fill end %u", (unsigned)i);
+    }
+    cstate_check("wrap-full-before-del");
+    TF_CHECK(mdel(2u) == RB_OK, "del 2 across ring wrap");
+    cstate_check("wrap-after-del-2");
+    TF_CHECK(mrc(out, &olen) == RB_OK, "read remaining after del");
+    TF_CHECK(olen == 3u && out[0] == 0xA2u, "remaining payload mismatch");
+    cstate_check("wrap-final");
+}
+
 int main(void)
 {
     RUN_TEST(t_c_init_validation);
@@ -584,6 +618,7 @@ int main(void)
     RUN_TEST(t_c_read_chapter_bounded);
     RUN_TEST(t_c_defensive_freeze);
     RUN_TEST(t_c_reinit);
+    RUN_TEST(t_c_chapter_ring_wrap);
     RUN_TEST(t_c_property);
     int rc = tf_summary();
     free(g_base);
